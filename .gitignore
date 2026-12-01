@@ -1,0 +1,11 @@
+# Simulation executables
+sim/axi_sim
+sim/fifo_sim
+
+# Waveform files
+*.vcd
+*.fst
+
+# Build outputs
+*.o
+*.out
