@@ -3,84 +3,123 @@
 
 module axi_lite_slave #(
     parameter ADDR_WIDTH = 8,
-    parameter DATA_WIDTH = 32
+    parameter DATA_WIDTH = 32,
+    parameter LEVEL_WIDTH = 5
 )(
     input wire ACLK,
     input wire ARESETN,
 
-    // Write address channel
+    // AXI write address channel
     input wire [ADDR_WIDTH-1:0] AWADDR,
     input wire AWVALID,
     output wire AWREADY,
 
-    // Write data channel
+    // AXI write data channel
     input wire [DATA_WIDTH-1:0] WDATA,
     input wire [DATA_WIDTH/8-1:0] WSTRB,
     input wire WVALID,
     output wire WREADY,
 
-    // Write response channel
+    // AXI write response channel
     output wire [1:0] BRESP,
     output wire BVALID,
     input wire BREADY,
 
-    // Read address channel
+    // AXI read address channel
     input wire [ADDR_WIDTH-1:0] ARADDR,
     input wire ARVALID,
     output wire ARREADY,
 
-    // Read data channel
+    // AXI read data channel
     output reg [DATA_WIDTH-1:0] RDATA,
     output wire [1:0] RRESP,
     output wire RVALID,
-    input wire RREADY
+    input wire RREADY,
+
+    // FIFO interface
+    output wire fifo_wr_en,
+    output wire [DATA_WIDTH-1:0] fifo_din,
+    input wire fifo_full,
+
+    output wire fifo_rd_en,
+    input wire [DATA_WIDTH-1:0] fifo_dout,
+    input wire fifo_data_valid,
+    input wire fifo_empty,
+
+    input wire fifo_overflow,
+    input wire fifo_underflow,
+    input wire [LEVEL_WIDTH-1:0] fifo_level
 );
 
-    // Register addresses
     localparam [ADDR_WIDTH-1:0] ADDR_CTRL   = 8'h00;
     localparam [ADDR_WIDTH-1:0] ADDR_STATUS = 8'h04;
     localparam [ADDR_WIDTH-1:0] ADDR_DATA   = 8'h08;
     localparam [ADDR_WIDTH-1:0] ADDR_LEVEL  = 8'h0C;
 
-    // Register bank
-    reg  [DATA_WIDTH-1:0] ctrl_reg;
-    wire [DATA_WIDTH-1:0] status_reg;
-    reg  [DATA_WIDTH-1:0] data_reg;
-    wire [DATA_WIDTH-1:0] level_reg;
+    localparam [1:0] RESP_OKAY   = 2'b00;
+    localparam [1:0] RESP_SLVERR = 2'b10;
 
-    // Placeholder values: connected to FIFO later
-    assign status_reg = {DATA_WIDTH{1'b0}};
-    assign level_reg  = {DATA_WIDTH{1'b0}};
+    // Control register
+    reg [DATA_WIDTH-1:0] ctrl_reg;
 
-    // Write channel buffers
+    // FIFO write channel buffers
     reg [ADDR_WIDTH-1:0] awaddr_reg;
     reg [DATA_WIDTH-1:0] wdata_reg;
     reg [DATA_WIDTH/8-1:0] wstrb_reg;
 
     reg aw_captured;
     reg w_captured;
+
+    // Write response registers
     reg bvalid_reg;
+    reg [1:0] bresp_reg;
 
-    // Read channel response register
+    // Read response registers
     reg rvalid_reg;
+    reg [1:0] rresp_reg;
 
-    // AXI write channel outputs
+    // Read state machine
+    localparam [1:0] RD_IDLE  = 2'b00;
+    localparam [1:0] RD_ISSUE = 2'b01;
+    localparam [1:0] RD_WAIT  = 2'b10;
+
+    reg [1:0] rd_state;
+  
+
+    integer i;
+
+    // AXI write handshakes
     assign AWREADY = !aw_captured && !bvalid_reg;
     assign WREADY  = !w_captured && !bvalid_reg;
 
     assign BVALID = bvalid_reg;
-    assign BRESP  = 2'b00;
+    assign BRESP  = bresp_reg;
 
-    // AXI read channel outputs
-    assign ARREADY = !rvalid_reg;
-    assign RVALID  = rvalid_reg;
-    assign RRESP   = 2'b00;
+    // AXI read handshakes
+    assign ARREADY = (rd_state == RD_IDLE) && !rvalid_reg;
 
-    integer i;
+    assign RVALID = rvalid_reg;
+    assign RRESP  = rresp_reg;
+
+    // FIFO write interface
+    assign fifo_din = wdata_reg;
+
+    assign fifo_wr_en =
+        aw_captured &&
+        w_captured &&
+        !bvalid_reg &&
+        (awaddr_reg == ADDR_DATA) &&
+        ctrl_reg[0] &&
+        !fifo_full &&
+        (&wstrb_reg);
+
+    // FIFO read interface
+    assign fifo_rd_en = (rd_state == RD_ISSUE);
 
     // ------------------------------------------------
     // AXI WRITE CHANNEL
     // ------------------------------------------------
+
     always @(posedge ACLK) begin
         if (!ARESETN) begin
             awaddr_reg  <= 0;
@@ -89,27 +128,28 @@ module axi_lite_slave #(
 
             aw_captured <= 0;
             w_captured  <= 0;
+
             bvalid_reg  <= 0;
+            bresp_reg   <= RESP_OKAY;
 
             ctrl_reg    <= 0;
-            data_reg    <= 0;
         end
         else begin
 
-            // Capture write address independently
+            // Capture address independently
             if (AWVALID && AWREADY) begin
                 awaddr_reg  <= AWADDR;
                 aw_captured <= 1;
             end
 
-            // Capture write data independently
+            // Capture data independently
             if (WVALID && WREADY) begin
                 wdata_reg   <= WDATA;
                 wstrb_reg   <= WSTRB;
                 w_captured  <= 1;
             end
 
-            // Execute transaction after both arrive
+            // Execute after both channels arrive
             if (aw_captured && w_captured && !bvalid_reg) begin
 
                 case (awaddr_reg)
@@ -120,18 +160,21 @@ module axi_lite_slave #(
                                 ctrl_reg[i*8 +: 8] <=
                                     wdata_reg[i*8 +: 8];
                         end
+
+                        bresp_reg <= RESP_OKAY;
                     end
 
                     ADDR_DATA: begin
-                        for (i = 0; i < DATA_WIDTH/8; i = i + 1) begin
-                            if (wstrb_reg[i])
-                                data_reg[i*8 +: 8] <=
-                                    wdata_reg[i*8 +: 8];
-                        end
+                        if (!ctrl_reg[0] ||
+                            fifo_full ||
+                            (wstrb_reg != {DATA_WIDTH/8{1'b1}}))
+                            bresp_reg <= RESP_SLVERR;
+                        else
+                            bresp_reg <= RESP_OKAY;
                     end
 
                     default: begin
-                        // Unsupported address: no register update
+                        bresp_reg <= RESP_SLVERR;
                     end
 
                 endcase
@@ -151,41 +194,87 @@ module axi_lite_slave #(
     // ------------------------------------------------
     // AXI READ CHANNEL
     // ------------------------------------------------
+
     always @(posedge ACLK) begin
         if (!ARESETN) begin
             RDATA      <= 0;
             rvalid_reg <= 0;
+            rresp_reg  <= RESP_OKAY;
+
+            rd_state   <= RD_IDLE;
+           
         end
         else begin
 
-            // Accept read address and select register
+            // Accept a read address
             if (ARVALID && ARREADY) begin
 
                 case (ARADDR)
 
-                    ADDR_CTRL:
-                        RDATA <= ctrl_reg;
+                    ADDR_CTRL: begin
+                        RDATA      <= ctrl_reg;
+                        rresp_reg  <= RESP_OKAY;
+                        rvalid_reg <= 1;
+                    end
 
-                    ADDR_STATUS:
-                        RDATA <= status_reg;
+                    ADDR_STATUS: begin
+                        RDATA <= {
+                            {(DATA_WIDTH-4){1'b0}},
+                            fifo_underflow,
+                            fifo_overflow,
+                            fifo_empty,
+                            fifo_full
+                        };
 
-                    ADDR_DATA:
-                        RDATA <= data_reg;
+                        rresp_reg  <= RESP_OKAY;
+                        rvalid_reg <= 1;
+                    end
 
-                    ADDR_LEVEL:
-                        RDATA <= level_reg;
+                    ADDR_LEVEL: begin
+                        RDATA <= {{(DATA_WIDTH-LEVEL_WIDTH){1'b0}},
+                                  fifo_level};
 
-                    default:
-                        RDATA <= 0;
+                        rresp_reg  <= RESP_OKAY;
+                        rvalid_reg <= 1;
+                    end
+
+                    ADDR_DATA: begin
+                        if (!ctrl_reg[0] || fifo_empty) begin
+                            RDATA      <= 0;
+                            rresp_reg  <= RESP_SLVERR;
+                            rvalid_reg <= 1;
+                        end
+                        else begin
+                            rd_state <= RD_ISSUE;
+                        end
+                    end
+
+                    default: begin
+                        RDATA      <= 0;
+                        rresp_reg  <= RESP_SLVERR;
+                        rvalid_reg <= 1;
+                    end
 
                 endcase
-
-                rvalid_reg <= 1;
             end
 
-            // Complete read response
+            // Issue synchronous FIFO read
+            else if (rd_state == RD_ISSUE) begin
+                rd_state <= RD_WAIT;
+            end
+
+            // Capture FIFO data after its read latency
+            else if (rd_state == RD_WAIT && fifo_data_valid) begin
+                RDATA      <= fifo_dout;
+                rresp_reg  <= RESP_OKAY;
+                rvalid_reg <= 1;
+                rd_state   <= RD_IDLE;
+            end
+
+            // Hold response until accepted
             if (rvalid_reg && RREADY)
                 rvalid_reg <= 0;
+
         end
     end
 
